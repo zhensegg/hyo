@@ -94,10 +94,10 @@ pub async fn run(
     let snapshot = snap.load();
     let tls_front = snapshot
         .core
-        .tls_server
+        .tls
         .as_ref()
         .ok_or("http3 requires TLS (listeners.http.tls or [acme])")?;
-    let mut sc = (*tls_front.load_full()).clone();
+    let mut sc = (*tls_front.config).clone();
     sc.alpn_protocols = vec![b"h3".to_vec()];
     drop(snapshot);
 
@@ -160,6 +160,7 @@ pub async fn run(
     }
     Ok(())
 }
+
 
 
 

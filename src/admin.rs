@@ -24,6 +24,7 @@ pub struct AdminCtx {
     pub snap: SharedSnap,
     pub config_path: String,
     pub workers: usize,
+    pub tls_front: Option<Arc<crate::tlsfront::TlsFrontend>>,
     pub lock: Arc<Mutex<()>>,
 }
 
@@ -32,7 +33,7 @@ impl AdminCtx {
         let _g = self.lock.lock().unwrap();
         let cfg = crate::config::Config::load(&self.config_path).map_err(|e| e.to_string())?;
         cfg.validate().map_err(|e| e.to_string())?;
-        let fresh = crate::core::build_snapshot(&cfg, self.workers, 0)?;
+        let fresh = crate::core::build_snapshot(&cfg, self.workers, 0, self.tls_front.clone())?;
         self.snap.store(Arc::new(fresh));
         tracing::info!(target: "hyo", "config reloaded from {}", self.config_path);
         Ok(())
@@ -193,7 +194,7 @@ fn stats_json(core: &Core, registry: &Registry) -> Value {
         "latency_p99_us": registry.latency_percentile(0.99).unwrap_or(0),
         "avg_latency_us": registry.avg_latency_us().unwrap_or(0),
         "active_conns": ACTIVE_CONNS.load(Relaxed),
-        "tls_terminated": core.tls_server.is_some(),
+        "tls_terminated": core.tls.is_some(),
         "upstreams": upstreams,
     })
 }
@@ -261,6 +262,8 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     let _ = LAT_BUCKETS;
     s
 }
+
+
 
 
 

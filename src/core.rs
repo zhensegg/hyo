@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+
+use crate::tlsfront::TlsFrontend;
 use tokio_rustls::rustls::ServerConfig;
 
 use crate::config::Config;
@@ -102,7 +104,7 @@ pub struct Core {
     pub request_id_enabled: bool,
     pub trusted_proxies: TrustedProxies,
     /// TLS server config when listener.tls is set (swapped on reload).
-    pub tls_server: Option<Arc<ArcSwap<ServerConfig>>>,
+    pub tls: Option<Arc<crate::tlsfront::TlsFrontend>>,
     pub started: Instant,
 }
 
@@ -116,11 +118,16 @@ pub type SharedSnap = Arc<ArcSwap<Snapshot>>;
 
 /// Build everything from a config file. `workers` fixed at process start
 /// (thread count cannot change on reload).
-pub fn build_snapshot(cfg: &Config, workers: usize, extra_shards: usize) -> Result<Snapshot, String> {
+pub fn build_snapshot(
+    cfg: &Config,
+    workers: usize,
+    extra_shards: usize,
+    tls_front: Option<Arc<TlsFrontend>>,
+) -> Result<Snapshot, String> {
     let upstreams = build_upstreams(cfg)?;
     let topology: Vec<usize> = upstreams.iter().map(|u| u.hosts.len()).collect();
     let registry = Arc::new(Registry::new(workers + extra_shards, &topology));
-    let core = build_core(cfg, upstreams)?;
+    let core = build_core(cfg, upstreams, tls_front)?;
     Ok(Snapshot { core, registry })
 }
 
@@ -188,32 +195,20 @@ fn build_client_connector(ca_path: Option<&str>) -> Result<tokio_rustls::TlsConn
     )))
 }
 
-fn build_server_tls(tls_cfg: &crate::config::TlsConfig) -> Result<ServerConfig, String> {
-    let certs: Vec<_> = {
-        let pem = std::fs::read(&tls_cfg.cert).map_err(|e| format!("tls.cert: {e}"))?;
-        let mut rd = std::io::BufReader::new(pem.as_slice());
-        rustls_pemfile::certs(&mut rd)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("tls.cert parse: {e}"))?
-    };
-    let key_pem = std::fs::read(&tls_cfg.key).map_err(|e| format!("tls.key: {e}"))?;
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_pem.as_slice()))
-        .map_err(|e| format!("tls.key parse: {e}"))?
-        .ok_or("tls.key: no private key found")?;
-    let mut sc = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("tls: {e}"))?;
-    sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(sc)
-}
 
-pub fn build_core(cfg: &Config, upstreams: Vec<Arc<Upstream>>) -> Result<Arc<Core>, String> {
+pub fn build_core(
+    cfg: &Config,
+    upstreams: Vec<Arc<Upstream>>,
+    tls_front: Option<Arc<TlsFrontend>>,
+) -> Result<Arc<Core>, String> {
     let router = Router::build(cfg, &upstreams);
     let g = &cfg.global;
-    let tls_server = match &cfg.listeners.http.tls {
-        Some(t) => Some(Arc::new(ArcSwap::from_pointee(build_server_tls(t)?))),
-        None => None,
+    let tls = match tls_front {
+        Some(f) => Some(f),
+        None => match &cfg.listeners.http.tls {
+            Some(t) => Some(crate::tlsfront::static_frontend(&t.cert, &t.key)?),
+            None => None,
+        },
     };    Ok(Arc::new(Core {
         upstreams,
         router,
@@ -228,18 +223,12 @@ pub fn build_core(cfg: &Config, upstreams: Vec<Arc<Upstream>>) -> Result<Arc<Cor
         json_log: g.log_format == "json",
         request_id_enabled: g.request_id,
         trusted_proxies: TrustedProxies::parse(&g.trusted_proxies)?,
-        tls_server,
+        tls,
         started: Instant::now(),
     }))
 }
 
-/// Rebuild only TLS server cert (hot rotation) into the existing swap slot.
-pub fn rotate_tls(cfg: &Config, core: &Core) -> Result<(), String> {
-    if let (Some(holder), Some(t)) = (&core.tls_server, &cfg.listeners.http.tls) {
-        let fresh = build_server_tls(t)?;
-        holder.store(Arc::new(fresh));
-    }
-    Ok(())
-}
+
+
 
 

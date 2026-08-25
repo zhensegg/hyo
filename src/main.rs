@@ -42,22 +42,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("crypto provider: {e:?}"))?;
 
     let h3_shards = usize::from(cfg.listeners.http.http3);
-    let snapshot = core::build_snapshot(&cfg, workers, h3_shards)?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+
+    // TLS frontend: ACME-managed (dynamic resolver) or static PEM files.
+    let tls_front = match &cfg.acme {
+        Some(ac) => {
+            let f = hyo::tlsfront::dynamic_frontend()?;
+            handles.push(hyo::acme::spawn_manager(
+                ac.clone(),
+                f.resolver.clone(),
+                shutdown_rx.clone(),
+            ));
+            Some(f)
+        }
+        None => None,
+    };
+    let snapshot = core::build_snapshot(&cfg, workers, h3_shards, tls_front.clone())?;
     let snap_shared: core::SharedSnap = Arc::new(ArcSwap::from_pointee(snapshot));
-    let registry = Arc::clone(&snap_shared.load_full().registry);
-    drop(registry);
 
     eprintln!(
-        "[hyo] config: {} upstream(s), {} route(s), {} worker thread(s), tls={}",
+        "[hyo] config: {} upstream(s), {} route(s), {} worker thread(s), tls={} acme={}",
         cfg.upstreams.len(),
         cfg.routes.len(),
         workers,
-        cfg.listeners.http.tls.is_some(),
+        tls_front.is_some(),
+        cfg.acme.is_some(),
     );
 
     let n_upstreams = cfg.upstreams.len();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut handles = Vec::with_capacity(workers + h3_shards);
     let listeners = make_listeners(&cfg.listeners.http.addr, workers)?;
 
     // HTTP/3 (QUIC) frontend on its own runtime thread.
@@ -103,6 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snap: snap_shared.clone(),
             config_path: config_path.clone(),
             workers,
+            tls_front: tls_front.clone(),
             lock: Arc::new(std::sync::Mutex::new(())),
         };
         let shutdown = shutdown_rx.clone();
@@ -221,5 +235,7 @@ fn make_listeners(addr: &str, n: usize) -> Result<Vec<std::net::TcpListener>, Bo
     first.set_nonblocking(true)?;
     Ok(vec![first])
 }
+
+
 
 

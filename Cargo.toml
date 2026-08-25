@@ -24,6 +24,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 quinn = "0.11"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+sha2 = "0.10"
+ring = "0.17"
 httparse = { version = "1", optional = true }
 monoio = { version = "0.2", optional = true }
 monoio-rustls = { version = "0.4", optional = true }
@@ -44,3 +48,4 @@ required-features = ["uring"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
+

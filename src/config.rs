@@ -8,9 +8,33 @@ pub struct Config {
     pub admin: Admin,
     #[serde(default)]
     pub global: Global,
+    /// ACME automatic TLS (Let's Encrypt / compatible). Overrides listeners.http.tls.
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct AcmeConfig {
+    /// Contact address, e.g. "admin@example.com".
+    pub email: String,
+    /// DNS names to issue certificates for.
+    pub domains: Vec<String>,
+    /// Use Let's Encrypt staging endpoint.
+    #[serde(default)]
+    pub staging: bool,
+    /// Persisted account + certificate storage.
+    #[serde(default = "default_acme_dir")]
+    pub storage_dir: String,
+    /// Override directory URL (private CA / pebble).
+    #[serde(default)]
+    pub directory_url: Option<String>,
+}
+
+fn default_acme_dir() -> String {
+    "data/acme".to_string()
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -187,8 +211,16 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.listeners.http.http3 && self.listeners.http.tls.is_none() {
-            return Err("http3 = true requires listeners.http.tls (QUIC always uses TLS 1.3)".into());
+        if self.listeners.http.http3 && self.listeners.http.tls.is_none() && self.acme.is_none() {
+            return Err("http3 = true requires listeners.http.tls or [acme] (QUIC always uses TLS 1.3)".into());
+        }
+        if let Some(acme) = &self.acme {
+            if acme.domains.is_empty() {
+                return Err("[acme]: domains must not be empty".into());
+            }
+            if !acme.email.contains('@') {
+                return Err(format!("[acme]: email {:?} looks invalid", acme.email).into());
+            }
         }
         for r in &self.routes {
             if r.path.is_empty() || !r.path.starts_with('/') {

@@ -138,12 +138,16 @@ pub async fn run_worker(
             continue;
         }
 
-        if let Some(holder) = &core.tls_server {
-            let acceptor = tokio_rustls::TlsAcceptor::from(holder.load_full());
+        if let Some(front) = &core.tls {
+            let acceptor = tokio_rustls::TlsAcceptor::from(front.config.clone());
             match acceptor.accept(stream).await {
                 Ok(s) => {
-                    let alpn_h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
-                    serve_conn(ServerIo::Tls(s), ctx.clone(), alpn_h2).await;
+                    let alpn = s.get_ref().1.alpn_protocol().map(|a| a.to_vec());
+                    if alpn.as_deref() == Some(b"tlsalpn") {
+                        // ACME TLS-ALPN-01 validation conn: handshake already served by the resolver.
+                        continue;
+                    }
+                    serve_conn(ServerIo::Tls(s), ctx.clone(), alpn.as_deref() == Some(b"h2")).await;
                 }
                 Err(e) => {
                     tracing::debug!(target: "hyo", "tls handshake failed: {e}");
@@ -500,6 +504,8 @@ where
         Err(e) => Err(e),
     }
 }
+
+
 
 
 
