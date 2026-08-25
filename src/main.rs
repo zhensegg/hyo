@@ -41,7 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .install_default()
         .map_err(|e| format!("crypto provider: {e:?}"))?;
 
-    let snapshot = core::build_snapshot(&cfg, workers)?;
+    let h3_shards = usize::from(cfg.listeners.http.http3);
+    let snapshot = core::build_snapshot(&cfg, workers, h3_shards)?;
     let snap_shared: core::SharedSnap = Arc::new(ArcSwap::from_pointee(snapshot));
     let registry = Arc::clone(&snap_shared.load_full().registry);
     drop(registry);
@@ -54,9 +55,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.listeners.http.tls.is_some(),
     );
 
-    let listeners = make_listeners(&cfg.listeners.http.addr, workers)?;
+    let n_upstreams = cfg.upstreams.len();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut handles = Vec::with_capacity(workers + h3_shards);
+    let listeners = make_listeners(&cfg.listeners.http.addr, workers)?;
 
+    // HTTP/3 (QUIC) frontend on its own runtime thread.
+    if cfg.listeners.http.http3 {
+        let snap = snap_shared.clone();
+        let shutdown = shutdown_rx.clone();
+        let addr: std::net::SocketAddr = cfg.listeners.http.addr.parse()?;
+        handles.push(std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("http3 runtime");
+            let ctx = Arc::new(WorkerCtx {
+                snap,
+                shard_idx: workers, // dedicated extra shard for h3
+                lb: LbLocal::new(n_upstreams),
+                pool: AsyncMutex::new(hyo::pool::Pool::new(
+                    cfg.global.pool_max_idle,
+                    Duration::from_secs(cfg.global.pool_idle_timeout_secs),
+                )),
+            });
+            if let Err(e) = rt.block_on(async move { hyo::http3::run(addr, ctx.snap.clone(), ctx, shutdown).await }) {
+                eprintln!("[hyo] http3 error: {e}");
+            }
+        }));
+    }
     // Health checks (reload-aware).
     {
         let snap = snap_shared.clone();
@@ -120,7 +147,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let mut handles = Vec::with_capacity(workers);
     for (i, l) in listeners.into_iter().enumerate() {
         let ctx = Arc::new(WorkerCtx {
             snap: snap_shared.clone(),
@@ -195,3 +221,5 @@ fn make_listeners(addr: &str, n: usize) -> Result<Vec<std::net::TcpListener>, Bo
     first.set_nonblocking(true)?;
     Ok(vec![first])
 }
+
+

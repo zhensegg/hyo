@@ -116,10 +116,10 @@ pub type SharedSnap = Arc<ArcSwap<Snapshot>>;
 
 /// Build everything from a config file. `workers` fixed at process start
 /// (thread count cannot change on reload).
-pub fn build_snapshot(cfg: &Config, workers: usize) -> Result<Snapshot, String> {
+pub fn build_snapshot(cfg: &Config, workers: usize, extra_shards: usize) -> Result<Snapshot, String> {
     let upstreams = build_upstreams(cfg)?;
     let topology: Vec<usize> = upstreams.iter().map(|u| u.hosts.len()).collect();
-    let registry = Arc::new(Registry::new(workers, &topology));
+    let registry = Arc::new(Registry::new(workers + extra_shards, &topology));
     let core = build_core(cfg, upstreams)?;
     Ok(Snapshot { core, registry })
 }
@@ -241,4 +241,5 @@ pub fn rotate_tls(cfg: &Config, core: &Core) -> Result<(), String> {
     }
     Ok(())
 }
+
 

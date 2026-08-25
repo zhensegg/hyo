@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -23,7 +23,7 @@ use crate::core::{Core, Snapshot};
 use crate::lb::{Host, LbLocal};
 use crate::pool::{ConnError, Pool};
 
-pub type DynBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
+pub type DynBody = http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const HOP_BY_HOP: &[&str] = &[
@@ -250,7 +250,7 @@ fn error_response(err: &FwdError, req_id: Option<&str>) -> Response<DynBody> {
     b.body(
         Full::new(Bytes::from(msg))
             .map_err(|never: Infallible| match never {})
-            .boxed(),
+            .boxed_unsync(),
     )
     .unwrap()
 }
@@ -260,11 +260,14 @@ struct ForwardResult {
     upstream_label: String,
 }
 
-async fn handle(
+pub(crate) async fn handle<B>(
     ctx: Arc<WorkerCtx>,
     remote: Option<SocketAddr>,
-    req: Request<Incoming>,
-) -> Result<Response<DynBody>, Infallible> {
+    req: Request<B>,
+) -> Result<Response<DynBody>, Infallible>
+where
+    B: Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
+{
     let start = Instant::now();
     let snap = ctx.snap.load_full();
     let core = &snap.core;
@@ -340,12 +343,15 @@ fn make_uri(authority: &hyper::http::uri::Authority, pq: Option<&hyper::http::ur
         .unwrap_or_default()
 }
 
-async fn forward(
+async fn forward<B>(
     ctx: &WorkerCtx,
     snap: &Arc<Snapshot>,
     remote: Option<SocketAddr>,
-    req: Request<Incoming>,
-) -> Result<ForwardResult, FwdError> {
+    req: Request<B>,
+) -> Result<ForwardResult, FwdError>
+where
+    B: Body<Data = Bytes, Error = hyper::Error> + Send + 'static,
+{
     let core: &Core = &snap.core;
     let shard = &snap.registry.shards[ctx.shard_idx];
 
@@ -416,7 +422,7 @@ async fn forward(
 
     let mut base_req = {
         parts.uri = make_uri(&host.authority, pq.as_ref());
-        Some(Request::from_parts(parts, body.boxed()))
+        Some(Request::from_parts(parts, body.boxed_unsync()))
     };
 
     let result = loop {
@@ -436,7 +442,7 @@ async fn forward(
                     .body(
                         Full::new(Bytes::new())
                             .map_err(|never: Infallible| match never {})
-                            .boxed(),
+                            .boxed_unsync(),
                     )
                     .map_err(|_| FwdError::Backend)?
             }
@@ -487,11 +493,15 @@ async fn forward(
             let (mut rparts, rbody) = resp.into_parts();
             strip_hop_by_hop(&mut rparts.headers);
             Ok(ForwardResult {
-                resp: Response::from_parts(rparts, rbody.boxed()),
+                resp: Response::from_parts(rparts, rbody.boxed_unsync()),
                 upstream_label: host.authority.as_str().to_string(),
             })
         }
         Err(e) => Err(e),
     }
 }
+
+
+
+
 

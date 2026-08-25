@@ -32,7 +32,7 @@ impl AdminCtx {
         let _g = self.lock.lock().unwrap();
         let cfg = crate::config::Config::load(&self.config_path).map_err(|e| e.to_string())?;
         cfg.validate().map_err(|e| e.to_string())?;
-        let fresh = crate::core::build_snapshot(&cfg, self.workers)?;
+        let fresh = crate::core::build_snapshot(&cfg, self.workers, 0)?;
         self.snap.store(Arc::new(fresh));
         tracing::info!(target: "hyo", "config reloaded from {}", self.config_path);
         Ok(())
@@ -84,7 +84,7 @@ fn unauthorized() -> Response<DynBody> {
         .body(
             Full::new(Bytes::from("unauthorized\n"))
                 .map_err(|never: Infallible| match never {})
-                .boxed(),
+                .boxed_unsync(),
         )
         .unwrap()
 }
@@ -93,7 +93,7 @@ fn ok(body: Vec<u8>, ctype: &str) -> Response<DynBody> {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", ctype)
-        .body(Full::new(Bytes::from(body)).map_err(|never: Infallible| match never {}).boxed())
+        .body(Full::new(Bytes::from(body)).map_err(|never: Infallible| match never {}).boxed_unsync())
         .unwrap()
 }
 
@@ -129,7 +129,7 @@ async fn admin_handle(ctx: AdminCtx, req: Request<Incoming>) -> Response<DynBody
                 .body(
                     Full::new(Bytes::from(format!("reload failed: {e}\n")))
                         .map_err(|never: Infallible| match never {})
-                        .boxed(),
+                        .boxed_unsync(),
                 )
                 .unwrap(),
         },
@@ -261,3 +261,7 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     let _ = LAT_BUCKETS;
     s
 }
+
+
+
+

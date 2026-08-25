@@ -24,6 +24,9 @@ pub struct Listener {
     /// Serve HTTP/2 only (prior knowledge, no TLS). Default: auto HTTP/1.1 (+ h2 via TLS/ALPN).
     #[serde(default)]
     pub http2_only: bool,
+    /// Enable HTTP/3 on the same port (UDP). Requires tls or [acme].
+    #[serde(default)]
+    pub http3: bool,
     /// TLS termination. When set, ALPN negotiates h2/http1.1 automatically.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
@@ -184,6 +187,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.listeners.http.http3 && self.listeners.http.tls.is_none() {
+            return Err("http3 = true requires listeners.http.tls (QUIC always uses TLS 1.3)".into());
+        }
         for r in &self.routes {
             if r.path.is_empty() || !r.path.starts_with('/') {
                 return Err(format!("route path {:?} must start with '/'", r.path).into());

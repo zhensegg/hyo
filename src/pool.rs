@@ -16,7 +16,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::config::Protocol;
 
-pub type AnyBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
+pub type AnyBody = http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>;
 
 type H1Tx = http1::SendRequest<AnyBody>;
 type H2Tx = http2::SendRequest<AnyBody>;
@@ -218,7 +218,7 @@ impl Pool {
                 Ok(resp) => {
                     // Reusable once this body drains; next user gates on ready().
                     self.push_idle(addr, tx);
-                    return Ok(resp.map(|b| b.boxed()));
+                    return Ok(resp.map(|b| b.boxed_unsync()));
                 }
                 Err(_) => {
                     // conn broken mid-send: request is consumed, caller decides on retry
@@ -258,7 +258,7 @@ impl Pool {
             match tx.send_request(req).await {
                 Ok(resp) => {
                     self.put_h2(addr, tx);
-                    return Ok(resp.map(|b| b.boxed()));
+                    return Ok(resp.map(|b| b.boxed_unsync()));
                 }
                 Err(_) => {
                     drop(tx);
@@ -269,3 +269,4 @@ impl Pool {
         Err(ConnError::Exhausted)
     }
 }
+
