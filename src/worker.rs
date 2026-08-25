@@ -180,7 +180,7 @@ async fn serve_conn(io: ServerIo, ctx: Arc<WorkerCtx>, alpn_h2: bool) {
             .pipeline_flush(true)
             .header_read_timeout(Some(header_to))
             .timer(TokioTimer::new())
-            .serve_connection(TokioIo::new(io), service)
+            .serve_connection_with_upgrades(TokioIo::new(io), service)
             .await
     };
     if let Err(e) = res {
@@ -281,6 +281,11 @@ where
     shard.in_flight.fetch_add(1, Relaxed);
 
     let method = req.method().clone();
+
+    // Authenticated CONNECT tunnel ingress.
+    if method == Method::CONNECT {
+        return Ok(handle_connect(core.clone(), req));
+    }
     let path = req.uri().path().to_string();
 
     let req_id = if core.request_id_enabled {
@@ -333,6 +338,79 @@ where
     }
 
     Ok(resp)
+}
+
+/// CONNECT proxying: validate token, answer 200, splice raw bytes to target.
+fn handle_connect<B>(
+    core: Arc<Core>,
+    mut req: Request<B>,
+) -> Response<DynBody>
+where
+    B: Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
+{
+    let Some(tunnel) = &core.tunnel else {
+        return plain_status(StatusCode::FORBIDDEN, "tunnel disabled");
+    };
+    if !tunnel.enabled {
+        return plain_status(StatusCode::FORBIDDEN, "tunnel disabled");
+    }
+    let ok = req
+        .headers()
+        .get("proxy-authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == format!("Bearer {}", tunnel.token))
+        .unwrap_or(false);
+    if !ok {
+        return plain_status(
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            "bad proxy credentials",
+        );
+    }
+
+    let authority = req.uri().to_string();
+    if !authority.contains(':') {
+        return plain_status(StatusCode::BAD_GATEWAY, "CONNECT requires host:port");
+    }
+
+    tokio::spawn(async move {
+        let upgraded = match hyper::upgrade::on(&mut req).await {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::debug!(target: "hyo", "connect upgrade failed: {e}");
+                return;
+            }
+        };
+        let target = match TcpStream::connect(&authority).await {
+            Ok(t) => {
+                let _ = t.set_nodelay(true);
+                t
+            }
+            Err(e) => {
+                tracing::debug!(target: "hyo", "connect target {authority}: {e}");
+                return;
+            }
+        };
+        let mut io = TokioIo::new(upgraded);
+        let mut target = target;
+        let copied = tokio::io::copy_bidirectional(&mut io, &mut target).await;
+        if copied.is_err() {
+            tracing::debug!(target: "hyo", "connect tunnel closed with error");
+        }
+    });
+
+    plain_status(StatusCode::OK, "")
+}
+
+fn plain_status(code: StatusCode, msg: &'static str) -> Response<DynBody> {
+    Response::builder()
+        .status(code)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(
+            Full::new(Bytes::from(msg))
+                .map_err(|never: Infallible| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap()
 }
 
 fn make_uri(authority: &hyper::http::uri::Authority, pq: Option<&hyper::http::uri::PathAndQuery>) -> Uri {
@@ -504,6 +582,7 @@ where
         Err(e) => Err(e),
     }
 }
+
 
 
 

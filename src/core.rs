@@ -3,13 +3,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-
-use crate::tlsfront::TlsFrontend;
 use tokio_rustls::rustls::ServerConfig;
 
-use crate::config::Config;
+use crate::config::{Config, SniRoute};
 use crate::lb::Upstream;
 use crate::stats::Registry;
+use crate::tlsfront::TlsFrontend;
 
 fn path_matches(path: &str, prefix: &str) -> bool {
     if path == prefix {
@@ -104,7 +103,10 @@ pub struct Core {
     pub request_id_enabled: bool,
     pub trusted_proxies: TrustedProxies,
     /// TLS server config when listener.tls is set (swapped on reload).
-    pub tls: Option<Arc<crate::tlsfront::TlsFrontend>>,
+    pub tls: Option<Arc<TlsFrontend>>,
+    /// SNI routing tables keyed by listener bind address.
+    pub sni: std::collections::HashMap<String, (Vec<SniRoute>, Option<String>)>,
+    pub tunnel: Option<crate::config::Tunnel>,
     pub started: Instant,
 }
 
@@ -129,6 +131,34 @@ pub fn build_snapshot(
     let registry = Arc::new(Registry::new(workers + extra_shards, &topology));
     let core = build_core(cfg, upstreams, tls_front)?;
     Ok(Snapshot { core, registry })
+}
+
+fn build_client_connector(ca_path: Option<&str>) -> Result<tokio_rustls::TlsConnector, String> {
+    let roots = match ca_path {
+        None => {
+            let mut roots = rustls::RootCertStore::empty();
+            let loaded = rustls_native_certs::load_native_certs();
+            for cert in &loaded.certs {
+                let _ = roots.add(cert.clone());
+            }
+            roots
+        }
+        Some(path) => {
+            let pem = std::fs::read(path).map_err(|e| format!("ca_cert {path}: {e}"))?;
+            let mut rd = std::io::BufReader::new(pem.as_slice());
+            let mut roots = rustls::RootCertStore::empty();
+            for c in rustls_pemfile::certs(&mut rd) {
+                let c = c.map_err(|e| format!("ca_cert {path}: {e}"))?;
+                roots.add(c).map_err(|e| format!("ca_cert {path}: {e}"))?;
+            }
+            roots
+        }
+    };
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )))
 }
 
 pub fn build_upstreams(cfg: &Config) -> Result<Vec<Arc<Upstream>>, String> {
@@ -167,34 +197,29 @@ pub fn build_upstreams(cfg: &Config) -> Result<Vec<Arc<Upstream>>, String> {
         .collect()
 }
 
-fn build_client_connector(ca_path: Option<&str>) -> Result<tokio_rustls::TlsConnector, String> {
-    let roots = match ca_path {
-        None => {
-            let mut roots = rustls::RootCertStore::empty();
-            let loaded = rustls_native_certs::load_native_certs();
-            for cert in &loaded.certs {
-                let _ = roots.add(cert.clone());
-            }
-            roots
-        }
-        Some(path) => {
-            let pem = std::fs::read(path).map_err(|e| format!("ca_cert {path}: {e}"))?;
-            let mut rd = std::io::BufReader::new(pem.as_slice());
-            let mut roots = rustls::RootCertStore::empty();
-            for c in rustls_pemfile::certs(&mut rd) {
-                let c = c.map_err(|e| format!("ca_cert {path}: {e}"))?;
-                roots.add(c).map_err(|e| format!("ca_cert {path}: {e}"))?;
-            }
-            roots
-        }
-    };
-    Ok(tokio_rustls::TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )))
+fn server_tls_config(
+    resolver: Arc<DynCertResolverAlias>,
+    alpn: &[&[u8]],
+) -> Result<Arc<ServerConfig>, String> {
+    let mut sc = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    sc.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+    Ok(Arc::new(sc))
 }
 
+type DynCertResolverAlias = crate::tlsfront::DynCertResolver;
+
+/// Build the TLS frontend for a config: explicit ACME front wins, then static PEM.
+fn resolve_frontend(cfg: &Config, tls_front: Option<Arc<TlsFrontend>>) -> Result<Option<Arc<TlsFrontend>>, String> {
+    match tls_front {
+        Some(f) => Ok(Some(f)),
+        None => match &cfg.listeners.http.tls {
+            Some(t) => Ok(Some(crate::tlsfront::static_frontend(&t.cert, &t.key)?)),
+            None => Ok(None),
+        },
+    }
+}
 
 pub fn build_core(
     cfg: &Config,
@@ -203,13 +228,22 @@ pub fn build_core(
 ) -> Result<Arc<Core>, String> {
     let router = Router::build(cfg, &upstreams);
     let g = &cfg.global;
-    let tls = match tls_front {
-        Some(f) => Some(f),
-        None => match &cfg.listeners.http.tls {
-            Some(t) => Some(crate::tlsfront::static_frontend(&t.cert, &t.key)?),
-            None => None,
-        },
-    };    Ok(Arc::new(Core {
+    let tls = resolve_frontend(cfg, tls_front)?;
+
+    let mut sni = std::collections::HashMap::new();
+    for s in &cfg.listeners.sni {
+        let routes: Vec<SniRoute> = s
+            .routes
+            .iter()
+            .map(|r| SniRoute {
+                name: r.name.to_ascii_lowercase(),
+                target: r.target.clone(),
+            })
+            .collect();
+        sni.insert(s.addr.clone(), (routes, s.default.clone()));
+    }
+
+    Ok(Arc::new(Core {
         upstreams,
         router,
         request_timeout: g.request_timeout_ms.map(Duration::from_millis),
@@ -224,11 +258,8 @@ pub fn build_core(
         request_id_enabled: g.request_id,
         trusted_proxies: TrustedProxies::parse(&g.trusted_proxies)?,
         tls,
+        sni,
+        tunnel: cfg.tunnel.clone(),
         started: Instant::now(),
     }))
 }
-
-
-
-
-

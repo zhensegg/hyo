@@ -73,6 +73,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n_upstreams = cfg.upstreams.len();
     let listeners = make_listeners(&cfg.listeners.http.addr, workers)?;
 
+    // L4 listeners: SNI passthrough routers.
+    for sl in &cfg.listeners.sni {
+        let snap = snap_shared.clone();
+        let shutdown = shutdown_rx.clone();
+        let addr = sl.addr.clone();
+        handles.push(std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("sni runtime");
+            if let Err(e) = rt.block_on(async move {
+                let std_l = std::net::TcpListener::bind(&addr)?;
+                std_l.set_nonblocking(true)?;
+                let listener = tokio::net::TcpListener::from_std(std_l)?;
+                hyo::l4::run_sni(listener, addr, snap, shutdown).await
+            }) {
+                eprintln!("[hyo] sni error: {e}");
+            }
+        }));
+    }
+
+    // L4 listeners: UDP relays.
+    for ul in &cfg.listeners.udp {
+        let shutdown = shutdown_rx.clone();
+        let ucfg = ul.clone();
+        handles.push(std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("udp runtime");
+            if let Err(e) = rt.block_on(async move { hyo::l4::run_udp(ucfg, shutdown).await }) {
+                eprintln!("[hyo] udp error: {e}");
+            }
+        }));
+    }
+
     // HTTP/3 (QUIC) frontend on its own runtime thread.
     if cfg.listeners.http.http3 {
         let snap = snap_shared.clone();
@@ -235,6 +271,7 @@ fn make_listeners(addr: &str, n: usize) -> Result<Vec<std::net::TcpListener>, Bo
     first.set_nonblocking(true)?;
     Ok(vec![first])
 }
+
 
 
 

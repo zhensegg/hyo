@@ -11,6 +11,10 @@ pub struct Config {
     /// ACME automatic TLS (Let's Encrypt / compatible). Overrides listeners.http.tls.
     #[serde(default)]
     pub acme: Option<AcmeConfig>,
+    /// Authenticated CONNECT tunnel ingress.
+    #[serde(default)]
+    pub tunnel: Option<Tunnel>,
+    #[serde(default)]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
@@ -40,6 +44,50 @@ fn default_acme_dir() -> String {
 #[derive(Debug, Deserialize, Clone)]
 pub struct Listeners {
     pub http: Listener,
+    /// L4 TLS passthrough routers (SNI-based).
+    #[serde(default)]
+    pub sni: Vec<SniListener>,
+    /// Raw UDP session relays.
+    #[serde(default)]
+    pub udp: Vec<UdpListener>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct SniListener {
+    pub addr: String,
+    /// Fallback target for non-matching/non-TLS traffic.
+    #[serde(default)]
+    pub default: Option<String>,
+    pub routes: Vec<SniRoute>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct SniRoute {
+    /// SNI to match; "*.example.com" suffix wildcards supported.
+    pub name: String,
+    /// "host:port" passthrough target (resolved per connection).
+    pub target: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct UdpListener {
+    pub addr: String,
+    /// "host:port" relay target.
+    pub target: String,
+    #[serde(default = "default_udp_timeout")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_udp_timeout() -> u64 {
+    60
+}
+
+/// Authenticated CONNECT tunnel ingress on HTTP listeners.
+#[derive(Debug, Deserialize, Clone)]
+pub struct TunnelConfig {
+    pub enabled: bool,
+    /// Bearer token required in Proxy-Authorization.
+    pub token: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -203,6 +251,13 @@ pub struct RouteConfig {
     pub upstream: String,
 }
 
+/// CONNECT tunnel section.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct Tunnel {
+    pub enabled: bool,
+    pub token: String,
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self, Box<dyn Error>> {
         let s = std::fs::read_to_string(path)?;
@@ -220,6 +275,11 @@ impl Config {
             }
             if !acme.email.contains('@') {
                 return Err(format!("[acme]: email {:?} looks invalid", acme.email).into());
+            }
+        }
+        for s in &self.listeners.sni {
+            if s.routes.is_empty() && s.default.is_none() {
+                return Err(format!("sni listener {} has no routes and no default", s.addr).into());
             }
         }
         for r in &self.routes {
@@ -250,3 +310,5 @@ impl Config {
         Ok(())
     }
 }
+
+
