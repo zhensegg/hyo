@@ -1,0 +1,24 @@
+name: hyobench
+services:
+  fast1:
+    build: .
+    entrypoint: ["hyo-fast-upstream", "0.0.0.0:9003", "f1"]
+    cpuset: "16-21"
+
+  hyo-uring:
+    build: .
+    entrypoint: ["hyo-uring", "/etc/hyo/config.toml"]
+    volumes:
+      - ./config-fast-noto.toml:/etc/hyo/config.toml:ro
+    ports:
+      - "18083:8080"
+      - "19997:9999"
+    security_opt: ["seccomp=unconfined"]
+    ulimits: { nofile: { soft: 1048576, hard: 1048576 } }
+    cpuset: "0-15"
+    depends_on: [fast1]
+
+  wrk:
+    image: williamyeh/wrk:latest
+    profiles: ["bench"]
+    cpuset: "22-27"

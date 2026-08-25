@@ -1,0 +1,70 @@
+name: hyo
+services:
+  upstream1:
+    build: .
+    entrypoint: ["hyo-upstream", "0.0.0.0:9001", "up1"]
+
+  upstream2:
+    build: .
+    entrypoint: ["hyo-upstream", "0.0.0.0:9002", "up2"]
+
+  hyo:
+    build: .
+    ports:
+      - "8080:8080"
+      - "9999:9999"
+    depends_on:
+      - upstream1
+      - upstream2
+
+  fast1:
+    build: .
+    entrypoint: ["hyo-fast-upstream", "0.0.0.0:9003", "f1"]
+
+  hyo-uring-fast:
+    build: .
+    entrypoint: ["hyo-uring", "/etc/hyo/config.toml"]
+    volumes:
+      - ./config-fast.toml:/etc/hyo/config.toml:ro
+    ports:
+      - "18082:8080"
+      - "19998:9999"
+    security_opt:
+      - seccomp=unconfined
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    depends_on:
+      - fast1
+
+  hyo-uring-noto:
+    build: .
+    entrypoint: ["hyo-uring", "/etc/hyo/config.toml"]
+    volumes:
+      - ./config-fast-noto.toml:/etc/hyo/config.toml:ro
+    ports:
+      - "18083:8080"
+      - "19997:9999"
+    security_opt:
+      - seccomp=unconfined
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    depends_on:
+      - fast1
+
+  hyo-fast:
+    build: .
+    ports:
+      - "18080:8080"
+      - "19999:9999"
+    volumes:
+      - ./config-fast.toml:/etc/hyo/config.toml:ro
+    depends_on:
+      - fast1
+
+  wrk:
+    image: williamyeh/wrk:latest
+    profiles: ["bench"]

@@ -1,0 +1,4 @@
+/target
+*.log
+*.pem
+smoke_*.txt

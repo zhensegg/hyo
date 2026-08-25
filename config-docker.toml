@@ -1,0 +1,23 @@
+[listeners.http]
+addr = "0.0.0.0:8080"
+http2_only = false
+
+[admin]
+addr = "0.0.0.0:9999"
+
+[global]
+workers = 0                        # 0 = все ядра контейнера
+pool_max_idle = 128
+pool_idle_timeout_secs = 90
+passive_cooldown_secs = 5
+request_timeout_ms = 30000
+
+[[upstreams]]
+name = "backend"
+strategy = "least_conn"
+health_check = { path = "/healthz", interval_secs = 5, timeout_ms = 2000 }
+hosts = ["upstream1:9001", "upstream2:9002"]
+
+[[routes]]
+path = "/"
+upstream = "backend"

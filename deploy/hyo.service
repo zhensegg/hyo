@@ -1,0 +1,22 @@
+[Unit]
+Description=hyo high-performance reverse proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hyo
+Group=hyo
+ExecStart=/usr/local/bin/hyo /etc/hyo/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+# thread-per-core wants a stable CPU set; raise fd limits for many conns
+LimitNOFILE=1048576
+MemoryDenyWriteExecute=true
+ProtectSystem=strict
+ReadWritePaths=/etc/hyo
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

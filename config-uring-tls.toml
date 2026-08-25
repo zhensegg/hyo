@@ -1,0 +1,20 @@
+[listeners.http]
+addr = "0.0.0.0:8443"
+tls = { cert = "/etc/hyo/cert.pem", key = "/etc/hyo/key.pem" }
+
+[admin]
+addr = "0.0.0.0:9999"
+
+[global]
+workers = 0
+pool_max_idle = 64
+request_timeout_ms = "null"
+
+[[upstreams]]
+name = "backend"
+strategy = "round_robin"
+hosts = ["fast1:9003"]
+
+[[routes]]
+path = "/"
+upstream = "backend"

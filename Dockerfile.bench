@@ -1,0 +1,18 @@
+FROM rust:1-slim AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --example fast_upstream \
+ && cargo build --release \
+ && cargo build --release --features uring --bin hyo-uring
+
+FROM ubuntu:24.04
+COPY --from=build /src/target/release/hyo /usr/local/bin/hyo
+COPY --from=build /src/target/release/hyo-uring /usr/local/bin/hyo-uring
+COPY --from=build /src/target/release/examples/fast_upstream /usr/local/bin/hyo-fast-upstream
+COPY config-bench.toml /etc/hyo/config.toml
+COPY config-bench-host.toml /etc/hyo/config-host.toml
+COPY bench-entrypoint.sh /usr/local/bin/bench-entrypoint.sh
+RUN chmod +x /usr/local/bin/bench-entrypoint.sh && ulimit -n 1048576 || true
+ENV ROLE=hyo
+EXPOSE 8080 9999 9003
+ENTRYPOINT ["/usr/local/bin/bench-entrypoint.sh"]
