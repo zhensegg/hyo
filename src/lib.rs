@@ -9,8 +9,8 @@ pub mod lb;
 pub mod pool;
 pub mod stats;
 pub mod tlsfront;
+
+#[cfg(all(unix, feature = "takeover"))]
+pub mod takeover;
+
 pub mod worker;
-
-
-
-

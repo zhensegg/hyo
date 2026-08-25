@@ -49,8 +49,8 @@ impl Shared {
         if cache.gen != gen || cache.pin.is_none() {
             cache.gen = gen;
             cache.pin = Some(snap.core.clone());
-            cache.server = snap.core.tls_server.as_ref().map(|holder| {
-                let mut sc = holder.load_full().as_ref().clone();
+            cache.server = snap.core.tls.as_ref().map(|front| {
+                let mut sc = front.config.as_ref().clone();
                 sc.alpn_protocols = vec![b"http/1.1".to_vec()];
                 Arc::new(sc)
             });
@@ -956,6 +956,7 @@ async fn serve_client(sh: Rc<Shared>, mut down: Conn<SrvIo>, peer: SocketAddr) -
         }
     }
 }
+
 
 
 

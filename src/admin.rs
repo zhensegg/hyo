@@ -40,9 +40,13 @@ impl AdminCtx {
     }
 }
 
-pub async fn run_admin(mut ctx: AdminCtx, mut shutdown: watch::Receiver<bool>) -> Result<(), BoxError> {
+pub async fn run_admin(
+    mut ctx: AdminCtx,
+    std_listener: std::net::TcpListener,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), BoxError> {
     let addr = ctx.snap.load().core.admin_addr.clone();
-    let tcp = TcpListener::bind(&addr).await?;
+    let tcp = TcpListener::from_std(std_listener)?;
     eprintln!("[hyo] admin listening on http://{addr} (GET /stats /healthz /upstreams /metrics, POST /reload)");
     loop {
         let stream = tokio::select! {
@@ -262,6 +266,8 @@ fn render_prometheus(core: &Core, registry: &Registry) -> String {
     let _ = LAT_BUCKETS;
     s
 }
+
+
 
 
 

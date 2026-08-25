@@ -180,7 +180,7 @@ async fn serve_conn(io: ServerIo, ctx: Arc<WorkerCtx>, alpn_h2: bool) {
             .pipeline_flush(true)
             .header_read_timeout(Some(header_to))
             .timer(TokioTimer::new())
-            .serve_connection_with_upgrades(TokioIo::new(io), service)
+            .serve_connection(TokioIo::new(io), service)
             .await
     };
     if let Err(e) = res {
@@ -582,6 +582,8 @@ where
         Err(e) => Err(e),
     }
 }
+
+
 
 
 

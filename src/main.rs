@@ -10,6 +10,48 @@ use hyo::core;
 use hyo::lb::LbLocal;
 use hyo::worker::WorkerCtx;
 
+#[cfg(all(unix, feature = "takeover"))]
+use std::os::unix::io::RawFd;
+#[cfg(not(all(unix, feature = "takeover")))]
+type RawFd = i32;
+
+/// Windows/no-feature shim: takeover is a unix capability.
+fn tcp_from_fd(fd: RawFd) -> Result<std::net::TcpListener, String> {
+    #[cfg(all(unix, feature = "takeover"))]
+    {
+        return hyo::takeover::tcp_from_fd(fd).map_err(|e| e.to_string());
+    }
+    #[cfg(not(all(unix, feature = "takeover")))]
+    {
+        let _ = fd;
+        Err("takeover requires unix + takeover feature".into())
+    }
+}
+
+fn udp_from_fd(fd: RawFd) -> Result<std::net::UdpSocket, String> {
+    #[cfg(all(unix, feature = "takeover"))]
+    {
+        return hyo::takeover::udp_from_fd(fd).map_err(|e| e.to_string());
+    }
+    #[cfg(not(all(unix, feature = "takeover")))]
+    {
+        let _ = fd;
+        Err("takeover requires unix + takeover feature".into())
+    }
+}
+
+#[cfg(all(unix, feature = "takeover"))]
+use std::os::unix::io::AsRawFd;
+
+#[cfg(feature = "pin_workers")]
+fn pin_worker(i: usize) {
+    if let Some(ids) = core_affinity::get_core_ids() {
+        if let Some(id) = ids.get(i % ids.len()) {
+            core_affinity::set_for_current(*id);
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = std::env::args().nth(1).unwrap_or_else(|| "config.toml".to_string());
     let cfg = hyo::config::Config::load(&config_path)?;
@@ -45,6 +87,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
+    // ---- listeners: bind (or take over) everything up front ----
+    // Canonical FD order for hot upgrade:
+    //   [http x workers][admin][sni x M][udp x K]
+    #[cfg(all(unix, feature = "takeover"))]
+    let takeover_path_env = std::env::var("HYO_TAKEOVER_SOCK").ok();
+    #[cfg(not(all(unix, feature = "takeover")))]
+    let takeover_path_env: Option<String> = None;
+
+    let sni_count = cfg.listeners.sni.len();
+    let udp_count = cfg.listeners.udp.len();
+    let total_fds = workers + 1 + sni_count + udp_count;
+    let mut fd_cursor = 0usize;
+    let mut takeover_fds: Option<Vec<RawFd>> = None;
+    #[cfg(all(unix, feature = "takeover"))]
+    let mut takeover_send_fds: Vec<RawFd> = Vec::new();
+    if let Some(path) = &takeover_path_env {
+        #[cfg(all(unix, feature = "takeover"))]
+        {
+            takeover_fds =
+                Some(hyo::takeover::recv_listener_fds(path, total_fds).map_err(|e| e.to_string())?);
+            eprintln!("[hyo] hot upgrade: took over {total_fds} listener fds");
+        }
+    }
+
+    let mut http_listeners: Vec<std::net::TcpListener> = Vec::new();
+    for _ in 0..workers {
+        let l = match &takeover_fds {
+            Some(fds) => tcp_from_fd(fds[fd_cursor])?,
+            None => make_listeners(&cfg.listeners.http.addr, workers)?.remove(0),
+        };
+        #[cfg(all(unix, feature = "takeover"))]
+        takeover_send_fds.push(l.as_raw_fd());
+        fd_cursor += 1;
+        http_listeners.push(l);
+    }
+    let admin_listener = match &takeover_fds {
+        Some(fds) => tcp_from_fd(fds[fd_cursor])?,
+        None => {
+            let l = std::net::TcpListener::bind(&cfg.admin.addr)?;
+            l.set_nonblocking(true)?;
+            l
+        }
+    };
+    #[cfg(all(unix, feature = "takeover"))]
+    takeover_send_fds.push(admin_listener.as_raw_fd());
+    fd_cursor += 1;
+    let mut sni_listeners = Vec::new();
+    for sl in &cfg.listeners.sni {
+        let l = match &takeover_fds {
+            Some(fds) => tcp_from_fd(fds[fd_cursor])?,
+            None => {
+                let l = std::net::TcpListener::bind(&sl.addr)?;
+                l.set_nonblocking(true)?;
+                l
+            }
+        };
+        #[cfg(all(unix, feature = "takeover"))]
+        takeover_send_fds.push(l.as_raw_fd());
+        fd_cursor += 1;
+        sni_listeners.push(l);
+    }
+    let mut udp_sockets = Vec::new();
+    for ul in &cfg.listeners.udp {
+        let s = match &takeover_fds {
+            Some(fds) => udp_from_fd(fds[fd_cursor])?,
+            None => {
+                let s = std::net::UdpSocket::bind(&ul.addr)?;
+                s.set_nonblocking(true)?;
+                s
+            }
+        };
+        #[cfg(all(unix, feature = "takeover"))]
+        takeover_send_fds.push(s.as_raw_fd());
+        fd_cursor += 1;
+        udp_sockets.push(s);
+    }
+
     // TLS frontend: ACME-managed (dynamic resolver) or static PEM files.
     let tls_front = match &cfg.acme {
         Some(ac) => {
@@ -62,78 +181,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snap_shared: core::SharedSnap = Arc::new(ArcSwap::from_pointee(snapshot));
 
     eprintln!(
-        "[hyo] config: {} upstream(s), {} route(s), {} worker thread(s), tls={} acme={}",
+        "[hyo] config: {} upstream(s), {} route(s), {} worker thread(s), tls={} acme={} takeover={}",
         cfg.upstreams.len(),
         cfg.routes.len(),
         workers,
         tls_front.is_some(),
         cfg.acme.is_some(),
+        takeover_path_env.is_some(),
     );
 
     let n_upstreams = cfg.upstreams.len();
-    let listeners = make_listeners(&cfg.listeners.http.addr, workers)?;
 
-    // L4 listeners: SNI passthrough routers.
-    for sl in &cfg.listeners.sni {
-        let snap = snap_shared.clone();
-        let shutdown = shutdown_rx.clone();
-        let addr = sl.addr.clone();
-        handles.push(std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("sni runtime");
-            if let Err(e) = rt.block_on(async move {
-                let std_l = std::net::TcpListener::bind(&addr)?;
-                std_l.set_nonblocking(true)?;
-                let listener = tokio::net::TcpListener::from_std(std_l)?;
-                hyo::l4::run_sni(listener, addr, snap, shutdown).await
-            }) {
-                eprintln!("[hyo] sni error: {e}");
-            }
-        }));
-    }
-
-    // L4 listeners: UDP relays.
-    for ul in &cfg.listeners.udp {
-        let shutdown = shutdown_rx.clone();
-        let ucfg = ul.clone();
-        handles.push(std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("udp runtime");
-            if let Err(e) = rt.block_on(async move { hyo::l4::run_udp(ucfg, shutdown).await }) {
-                eprintln!("[hyo] udp error: {e}");
-            }
-        }));
-    }
-
-    // HTTP/3 (QUIC) frontend on its own runtime thread.
-    if cfg.listeners.http.http3 {
-        let snap = snap_shared.clone();
-        let shutdown = shutdown_rx.clone();
-        let addr: std::net::SocketAddr = cfg.listeners.http.addr.parse()?;
-        handles.push(std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("http3 runtime");
-            let ctx = Arc::new(WorkerCtx {
-                snap,
-                shard_idx: workers, // dedicated extra shard for h3
-                lb: LbLocal::new(n_upstreams),
-                pool: AsyncMutex::new(hyo::pool::Pool::new(
-                    cfg.global.pool_max_idle,
-                    Duration::from_secs(cfg.global.pool_idle_timeout_secs),
-                )),
-            });
-            if let Err(e) = rt.block_on(async move { hyo::http3::run(addr, ctx.snap.clone(), ctx, shutdown).await }) {
-                eprintln!("[hyo] http3 error: {e}");
-            }
-        }));
-    }
-    // Health checks (reload-aware).
+    // Health checks.
     {
         let snap = snap_shared.clone();
         let shutdown = shutdown_rx.clone();
@@ -146,7 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Admin + hot reload endpoint.
+    // Admin (pre-bound listener).
     {
         let admin_ctx = AdminCtx {
             snap: snap_shared.clone(),
@@ -156,13 +215,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lock: Arc::new(std::sync::Mutex::new(())),
         };
         let shutdown = shutdown_rx.clone();
+        let l = admin_listener;
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("admin runtime");
-            if let Err(e) = rt.block_on(async move { hyo::admin::run_admin(admin_ctx, shutdown).await }) {
-                tracing::error!(target: "hyo", "admin error: {e}");
+            if let Err(e) =
+                rt.block_on(async move { hyo::admin::run_admin(admin_ctx, l, shutdown).await })
+            {
+                eprintln!("[hyo] admin error: {e}");
             }
         });
     }
@@ -174,6 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snap: snap_shared.clone(),
             config_path: config_path.clone(),
             workers,
+            tls_front: tls_front.clone(),
             lock: Arc::new(std::sync::Mutex::new(())),
         };
         std::thread::spawn(move || {
@@ -188,26 +251,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(_) => return,
                     };
                 while sig.recv().await.is_some() {
-                    match admin_ctx.reload() {
-                        Ok(()) => {}
-                        Err(e) => tracing::error!(target: "hyo", "SIGHUP reload failed: {e}"),
+                    if let Err(e) = admin_ctx.reload() {
+                        eprintln!("[hyo] SIGHUP reload failed: {e}");
                     }
                 }
             });
         });
     }
 
-    for (i, l) in listeners.into_iter().enumerate() {
+    // HTTP workers (thread-per-core).
+    for (i, l) in http_listeners.into_iter().enumerate() {
         let ctx = Arc::new(WorkerCtx {
             snap: snap_shared.clone(),
             shard_idx: i,
-            lb: LbLocal::new(cfg.upstreams.len()),
+            lb: LbLocal::new(n_upstreams),
             pool: AsyncMutex::new(hyo::pool::Pool::new(
                 cfg.global.pool_max_idle,
                 Duration::from_secs(cfg.global.pool_idle_timeout_secs),
             )),
         });
         let shutdown = shutdown_tx.subscribe();
+        #[cfg(feature = "pin_workers")]
+        pin_worker(i);
         handles.push(std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -223,6 +288,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }));
     }
 
+    // HTTP/3 (QUIC) frontend on its own runtime thread.
+    if cfg.listeners.http.http3 {
+        let snap = snap_shared.clone();
+        let shutdown = shutdown_rx.clone();
+        let addr: std::net::SocketAddr = cfg.listeners.http.addr.parse()?;
+        #[cfg(feature = "pin_workers")]
+        pin_worker(workers);
+        handles.push(std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("http3 runtime");
+            let ctx = Arc::new(WorkerCtx {
+                snap,
+                shard_idx: workers,
+                lb: LbLocal::new(n_upstreams),
+                pool: AsyncMutex::new(hyo::pool::Pool::new(
+                    cfg.global.pool_max_idle,
+                    Duration::from_secs(cfg.global.pool_idle_timeout_secs),
+                )),
+            });
+            if let Err(e) =
+                rt.block_on(async move { hyo::http3::run(addr, ctx.snap.clone(), ctx, shutdown).await })
+            {
+                eprintln!("[hyo] http3 error: {e}");
+            }
+        }));
+    }
+
+    // SNI passthrough routers (pre-bound).
+    for sl in &cfg.listeners.sni {
+        let snap = snap_shared.clone();
+        let shutdown = shutdown_rx.clone();
+        let addr = sl.addr.clone();
+        let l = sni_listeners.remove(0);
+        handles.push(std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("sni runtime");
+            if let Err(e) = rt.block_on(async move {
+                let listener = TcpListener::from_std(l)?;
+                hyo::l4::run_sni(listener, addr, snap, shutdown).await
+            }) {
+                eprintln!("[hyo] sni error: {e}");
+            }
+        }));
+    }
+
+    // UDP relays (pre-bound).
+    for ul in &cfg.listeners.udp {
+        let shutdown = shutdown_rx.clone();
+        let target = ul.target.clone();
+        let timeout = ul.idle_timeout_secs;
+        let s = udp_sockets.remove(0);
+        handles.push(std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("udp runtime");
+            if let Err(e) =
+                rt.block_on(async move { hyo::l4::run_udp(s, target, timeout, shutdown).await })
+            {
+                eprintln!("[hyo] udp error: {e}");
+            }
+        }));
+    }
+
+    // Parent only: serve hot-upgrade handoffs to a future instance.
+    #[cfg(all(unix, feature = "takeover"))]
+    if takeover_path_env.is_none() {
+        let path = hyo::takeover::sock_path(&cfg.listeners.http.addr);
+        let all_fds: Vec<RawFd> = takeover_send_fds.clone();
+        let tx = shutdown_tx.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("takeover runtime");
+            if let Err(e) =
+                rt.block_on(async move { hyo::takeover::serve_takeover(path, Arc::new(all_fds), tx, shutdown_rx).await })
+            {
+                eprintln!("[hyo] takeover error: {e}");
+            }
+        });
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -239,8 +390,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// N listeners: SO_REUSEPORT per-worker binds on unix (kernel load balancing),
-/// single shared acceptor elsewhere.
+/// Bind or take over a TCP listener depending on the takeover mode.
 fn make_listeners(addr: &str, n: usize) -> Result<Vec<std::net::TcpListener>, Box<dyn std::error::Error>> {
     #[cfg(unix)]
     {

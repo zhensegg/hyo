@@ -28,6 +28,8 @@ instant-acme = { version = "0.8", default-features = false, features = ["ring", 
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 sha2 = "0.10"
 ring = "0.17"
+passfd = { version = "0.1", optional = true }
+core_affinity = { version = "0.8", optional = true }
 httparse = { version = "1", optional = true }
 monoio = { version = "0.2", optional = true }
 monoio-rustls = { version = "0.4", optional = true }
@@ -35,6 +37,8 @@ monoio-rustls = { version = "0.4", optional = true }
 [features]
 default = []
 uring = ["dep:httparse", "dep:monoio", "dep:monoio-rustls"]
+takeover = ["dep:passfd"]
+pin_workers = ["dep:core_affinity"]
 
 [[bin]]
 name = "hyo"
@@ -48,4 +52,6 @@ required-features = ["uring"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+
 

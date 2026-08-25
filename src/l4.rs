@@ -237,22 +237,26 @@ impl UdpSessionTable {
     }
 }
 
-pub async fn run_udp(cfg: UdpListener, mut shutdown: watch::Receiver<bool>) -> Result<(), BoxError> {
+pub async fn run_udp(
+    std_sock: std::net::UdpSocket,
+    target_str: String,
+    idle_timeout_secs: u64,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), BoxError> {
     use std::net::ToSocketAddrs;
-    let target: SocketAddr = cfg
-        .target
+    let target: SocketAddr = target_str
         .to_socket_addrs()
-        .map_err(|e| format!("udp target {}: {e}", cfg.target))?
+        .map_err(|e| format!("udp target {target_str}: {e}"))?
         .next()
-        .ok_or_else(|| format!("udp target {} did not resolve", cfg.target))?;
+        .ok_or_else(|| format!("udp target {target_str} did not resolve"))?;
 
-    let main_sock = Arc::new(UdpSocket::bind(&cfg.addr).await?);
+    let main_sock = Arc::new(UdpSocket::from_std(std_sock)?);
     let table = Arc::new(UdpSessionTable {
         main: main_sock.clone(),
         map: Mutex::new(HashMap::new()),
-        idle_timeout: Duration::from_secs(cfg.idle_timeout_secs.max(5)),
+        idle_timeout: Duration::from_secs(idle_timeout_secs.max(5)),
     });
-    eprintln!("[hyo] udp relay listening on udp://{} -> {}", cfg.addr, cfg.target);
+    eprintln!("[hyo] udp relay listening on udp://{} -> {}", main_sock.local_addr().map(|a| a.to_string()).unwrap_or_default(), target_str);
 
     // Downstream direction: one task per session socket.
     {
@@ -312,6 +316,7 @@ const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<UdpSessionTable>();
 };
+
 
 
 
